@@ -1,6 +1,6 @@
 name: Run Qwen Coder GGUF with Restorer
 
-on:
+"on":
   workflow_dispatch:
     inputs:
       context_size:
@@ -15,6 +15,7 @@ on:
       keep_alive_minutes:
         description: "How long to keep the API online (max 345)"
         required: true
+        type: string
         default: "345"
 permissions:
   contents: read
@@ -37,4 +38,3 @@ jobs:
       LLAMA_SERVER: ${{ github.workspace }}/data/bin/llama-server
       CLOUDFLARED: ${{ github.workspace }}/data/bin/cloudflared
       LLAMA_PORT: "8080"
-      CACHE_VERSION: "qwen-coder-v1"
