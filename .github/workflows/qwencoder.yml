@@ -1,4 +1,4 @@
-name: Run Qwen Coder GGUF with Restorer
+name: Run Qwen Coder GGUF with Restorer (No API Key)
 
 "on":
   workflow_dispatch:
@@ -40,7 +40,6 @@ jobs:
       LLAMA_PORT: "8080"
       CACHE_VERSION: "qwen-coder-v1"
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
-      LLAMA_API_KEY: ${{ secrets.LLAMA_API_KEY }}
 
     steps:
       - name: Confirm workflow job is running
@@ -198,14 +197,6 @@ jobs:
           path: data
           key: qwen-coder-${{ env.CACHE_VERSION }}-q4km-${{ runner.os }}-${{ github.run_id }}
 
-      - name: Require API key
-        shell: bash
-        run: |
-          if [[ -z "${LLAMA_API_KEY:-}" ]]; then
-            echo "::error::Create repository secret LLAMA_API_KEY before starting the public API."
-            exit 1
-          fi
-
       - name: Start Qwen API and Cloudflare tunnel
         shell: bash
         env:
@@ -222,7 +213,6 @@ jobs:
             --ctx-size "$CONTEXT_SIZE" \
             --threads 4 \
             --batch-size 128 \
-            --api-key "$LLAMA_API_KEY" \
             > data/logs/llama-server.log 2>&1 &
           SERVER_PID=$!
 
@@ -230,7 +220,6 @@ jobs:
           READY=false
           for i in $(seq 1 120); do
             if curl --silent --fail \
-              -H "Authorization: Bearer $LLAMA_API_KEY" \
               "http://127.0.0.1:${LLAMA_PORT}/health" >/dev/null; then
               READY=true
               break
@@ -279,7 +268,7 @@ jobs:
             echo "Models: \`${PUBLIC_URL}/v1/models\`"
             echo "Chat: \`${PUBLIC_URL}/v1/chat/completions\`"
             echo
-            echo "Authentication: Bearer token required (repository secret LLAMA_API_KEY)."
+            echo "Authentication: No API key required."
             echo "The tunnel URL changes on each run."
           } >> "$GITHUB_STEP_SUMMARY"
 
