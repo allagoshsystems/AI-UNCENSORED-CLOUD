@@ -1,0 +1,40 @@
+name: Run Qwen Coder GGUF with Restorer
+
+on:
+  workflow_dispatch:
+    inputs:
+      context_size:
+        description: "Model context size"
+        required: true
+        default: "4096"
+        type: choice
+        options:
+          - "4096"
+          - "8192"
+          - "16384"
+      keep_alive_minutes:
+        description: "How long to keep the API online (max 345)"
+        required: true
+        default: "345"
+permissions:
+  contents: read
+
+concurrency:
+  group: qwen-coder-public-server
+  cancel-in-progress: true
+
+jobs:
+  serve:
+    name: Restore Qwen Coder, start API and Cloudflare tunnel
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    env:
+      MODEL_REPO: BlossomsAI/Qwen2.5-Coder-7B-Instruct-Uncensored-GGUF
+      MODEL_FILE: q4_k_m.gguf
+      MODEL_PATH: ${{ github.workspace }}/data/models/model.gguf
+      DATA_DIR: ${{ github.workspace }}/data
+      LLAMA_SERVER: ${{ github.workspace }}/data/bin/llama-server
+      CLOUDFLARED: ${{ github.workspace }}/data/bin/cloudflared
+      LLAMA_PORT: "8080"
+      CACHE_VERSION: "qwen-coder-v1"
