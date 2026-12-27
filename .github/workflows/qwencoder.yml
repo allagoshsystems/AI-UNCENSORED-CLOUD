@@ -38,3 +38,276 @@ jobs:
       LLAMA_SERVER: ${{ github.workspace }}/data/bin/llama-server
       CLOUDFLARED: ${{ github.workspace }}/data/bin/cloudflared
       LLAMA_PORT: "8080"
+      CACHE_VERSION: "qwen-coder-v1"
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      LLAMA_API_KEY: ${{ secrets.LLAMA_API_KEY }}
+
+    steps:
+      - name: Confirm workflow job is running
+        shell: bash
+        run: |
+          echo "Qwen Coder Restorer job initialized."
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check runner resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "CPU:"; nproc
+          echo "Memory:"; free -h
+          echo "Disk:"; df -h /
+
+      # RESTORER: restore model + compiled binaries from the Actions cache.
+      - name: Restore Qwen data cache
+        id: data-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: qwen-coder-${{ env.CACHE_VERSION }}-q4km-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            qwen-coder-${{ env.CACHE_VERSION }}-q4km-${{ runner.os }}-
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake git libcurl4-openssl-dev \
+            pkg-config curl ca-certificates jq
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+
+      - name: Prepare data directories
+        run: |
+          mkdir -p data/models data/bin data/config data/logs
+
+      - name: Validate restored data
+        id: validate
+        shell: bash
+        run: |
+          set -euo pipefail
+          VALID=true
+          test -s "$MODEL_PATH" || VALID=false
+          test -x "$LLAMA_SERVER" || VALID=false
+          test -x "$CLOUDFLARED" || VALID=false
+          test -s "$DATA_DIR/manifest.json" || VALID=false
+
+          if [[ "$VALID" == "true" ]]; then
+            [[ "$(head -c 4 "$MODEL_PATH")" == "GGUF" ]] || VALID=false
+            jq -e '.model_repo == "BlossomsAI/Qwen2.5-Coder-7B-Instruct-Uncensored-GGUF"' \
+              "$DATA_DIR/manifest.json" >/dev/null || VALID=false
+            jq -e '.model_file == "q4_k_m.gguf"' \
+              "$DATA_DIR/manifest.json" >/dev/null || VALID=false
+          fi
+
+          if [[ "$VALID" == "true" ]]; then
+            "$LLAMA_SERVER" --version
+            "$CLOUDFLARED" --version
+            echo "data_valid=true" >> "$GITHUB_OUTPUT"
+            echo "RESTORER: valid cache found; reusing model and binaries."
+            du -sh data
+          else
+            echo "data_valid=false" >> "$GITHUB_OUTPUT"
+            echo "RESTORER: cache missing or invalid; rebuilding data."
+            rm -rf data
+            mkdir -p data/models data/bin data/config data/logs
+          fi
+
+      - name: Download Qwen GGUF
+        if: steps.validate.outputs.data_valid != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          URL="https://huggingface.co/${MODEL_REPO}/resolve/main/${MODEL_FILE}?download=true"
+          echo "Downloading ${MODEL_REPO}/${MODEL_FILE}"
+          if [[ -n "${HF_TOKEN:-}" ]]; then
+            curl --fail --location --retry 5 --retry-all-errors \
+              --header "Authorization: Bearer ${HF_TOKEN}" \
+              "$URL" --output "$MODEL_PATH"
+          else
+            curl --fail --location --retry 5 --retry-all-errors \
+              "$URL" --output "$MODEL_PATH"
+          fi
+          test -s "$MODEL_PATH"
+          [[ "$(head -c 4 "$MODEL_PATH")" == "GGUF" ]]
+          ls -lh "$MODEL_PATH"
+
+      - name: Build llama.cpp server
+        if: steps.validate.outputs.data_valid != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git data/llama.cpp
+          cmake -S data/llama.cpp -B data/llama.cpp/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CURL=ON
+          cmake --build data/llama.cpp/build \
+            --config Release --target llama-server -j2
+          cp data/llama.cpp/build/bin/llama-server "$LLAMA_SERVER"
+          chmod +x "$LLAMA_SERVER"
+          "$LLAMA_SERVER" --version
+
+      - name: Install Cloudflare Quick Tunnel
+        if: steps.validate.outputs.data_valid != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 5 \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+            --output "$CLOUDFLARED"
+          chmod +x "$CLOUDFLARED"
+          "$CLOUDFLARED" --version
+
+      - name: Write model manifest
+        if: steps.validate.outputs.data_valid != 'true'
+        shell: bash
+        run: |
+          jq -n \
+            --arg repo "$MODEL_REPO" \
+            --arg file "$MODEL_FILE" \
+            --arg cache "$CACHE_VERSION" \
+            '{
+              version: 1,
+              model_repo: $repo,
+              model_file: $file,
+              quantization: "Q4_K_M",
+              engine: "llama.cpp",
+              cache_version: $cache
+            }' > data/manifest.json
+
+      - name: Verify files before caching
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$MODEL_PATH"
+          test -x "$LLAMA_SERVER"
+          test -x "$CLOUDFLARED"
+          [[ "$(head -c 4 "$MODEL_PATH")" == "GGUF" ]]
+          jq empty data/manifest.json
+          du -sh data
+
+      # Save only on a cache miss; Actions cache entries are immutable.
+      - name: Save Qwen data cache
+        if: steps.validate.outputs.data_valid != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: data
+          key: qwen-coder-${{ env.CACHE_VERSION }}-q4km-${{ runner.os }}-${{ github.run_id }}
+
+      - name: Require API key
+        shell: bash
+        run: |
+          if [[ -z "${LLAMA_API_KEY:-}" ]]; then
+            echo "::error::Create repository secret LLAMA_API_KEY before starting the public API."
+            exit 1
+          fi
+
+      - name: Start Qwen API and Cloudflare tunnel
+        shell: bash
+        env:
+          CONTEXT_SIZE: ${{ inputs.context_size || '4096' }}
+          KEEP_ALIVE: ${{ inputs.keep_alive_minutes || '345' }}
+        run: |
+          set -euo pipefail
+          mkdir -p data/logs
+
+          "$LLAMA_SERVER" \
+            --model "$MODEL_PATH" \
+            --host 127.0.0.1 \
+            --port "$LLAMA_PORT" \
+            --ctx-size "$CONTEXT_SIZE" \
+            --threads 4 \
+            --batch-size 128 \
+            --api-key "$LLAMA_API_KEY" \
+            > data/logs/llama-server.log 2>&1 &
+          SERVER_PID=$!
+
+          echo "Waiting for llama.cpp health endpoint..."
+          READY=false
+          for i in $(seq 1 120); do
+            if curl --silent --fail \
+              -H "Authorization: Bearer $LLAMA_API_KEY" \
+              "http://127.0.0.1:${LLAMA_PORT}/health" >/dev/null; then
+              READY=true
+              break
+            fi
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              echo "::error::llama-server exited during startup."
+              tail -n 100 data/logs/llama-server.log || true
+              exit 1
+            fi
+            sleep 5
+          done
+          [[ "$READY" == "true" ]] || {
+            echo "::error::llama-server health check timed out."
+            tail -n 100 data/logs/llama-server.log || true
+            exit 1
+          }
+
+          "$CLOUDFLARED" tunnel --no-autoupdate \
+            --url "http://127.0.0.1:${LLAMA_PORT}" \
+            > data/logs/cloudflared.log 2>&1 &
+          TUNNEL_PID=$!
+
+          PUBLIC_URL=""
+          for i in $(seq 1 60); do
+            PUBLIC_URL="$(grep -Eo 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' \
+              data/logs/cloudflared.log | head -n 1 || true)"
+            [[ -n "$PUBLIC_URL" ]] && break
+            kill -0 "$TUNNEL_PID" 2>/dev/null || {
+              echo "::error::cloudflared exited."
+              tail -n 100 data/logs/cloudflared.log || true
+              exit 1
+            }
+            sleep 2
+          done
+
+          [[ -n "$PUBLIC_URL" ]] || {
+            echo "::error::Could not obtain the Quick Tunnel URL."
+            tail -n 100 data/logs/cloudflared.log || true
+            exit 1
+          }
+
+          {
+            echo "## Qwen Coder API is online"
+            echo
+            echo "Base URL: \`${PUBLIC_URL}/v1\`"
+            echo "Models: \`${PUBLIC_URL}/v1/models\`"
+            echo "Chat: \`${PUBLIC_URL}/v1/chat/completions\`"
+            echo
+            echo "Authentication: Bearer token required (repository secret LLAMA_API_KEY)."
+            echo "The tunnel URL changes on each run."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Qwen API is online: ${PUBLIC_URL}/v1"
+          echo "Keep-alive: ${KEEP_ALIVE} minutes"
+
+          END=$((SECONDS + KEEP_ALIVE * 60))
+          while (( SECONDS < END )); do
+            kill -0 "$SERVER_PID" 2>/dev/null || {
+              echo "::error::llama-server stopped."
+              tail -n 100 data/logs/llama-server.log || true
+              exit 1
+            }
+            kill -0 "$TUNNEL_PID" 2>/dev/null || {
+              echo "::error::cloudflared stopped."
+              tail -n 100 data/logs/cloudflared.log || true
+              exit 1
+            }
+            sleep 30
+          done
+
+          echo "Keep-alive period completed."
+
+      - name: Upload logs if run fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qwen-coder-server-logs
+          path: data/logs/
+          if-no-files-found: ignore
+          retention-days: 3
