@@ -31,16 +31,20 @@ jobs:
           pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
           pip install -r ComfyUI/requirements.txt
           pip install -r ComfyUI/custom_nodes/ComfyUI-LTXVideo/requirements.txt
-          pip install huggingface_hub hf_transfer
+          pip install "huggingface_hub[cli]"
 
       - name: Download optimized LTX-Video 2B Distilled model (Hugging Face)
-        env:
-          HF_HUB_ENABLE_HF_TRANSFER: "1"
         run: |
           mkdir -p ComfyUI/models/checkpoints
-          huggingface-cli download Lightricks/LTX-Video \
-            ltxv-2b-0.9.8-distilled.safetensors \
-            --local-dir ComfyUI/models/checkpoints
+          if command -v hf >/dev/null 2>&1; then
+            hf download Lightricks/LTX-Video ltxv-2b-0.9.8-distilled.safetensors --local-dir ComfyUI/models/checkpoints
+          elif python -m huggingface_hub.commands.huggingface_cli --help >/dev/null 2>&1; then
+            python -m huggingface_hub.commands.huggingface_cli download Lightricks/LTX-Video ltxv-2b-0.9.8-distilled.safetensors --local-dir ComfyUI/models/checkpoints
+          else
+            curl -fL "https://huggingface.co/Lightricks/LTX-Video/resolve/main/ltxv-2b-0.9.8-distilled.safetensors" \
+              -o ComfyUI/models/checkpoints/ltxv-2b-0.9.8-distilled.safetensors
+          fi
+          ls -lh ComfyUI/models/checkpoints/ltxv-2b-0.9.8-distilled.safetensors
 
       - name: Install cloudflared
         run: |
