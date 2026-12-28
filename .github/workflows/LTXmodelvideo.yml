@@ -55,8 +55,8 @@ jobs:
       - name: Start ComfyUI & Cloudflare Quick Tunnel (keep alive 5h 50m)
         run: |
           cd ComfyUI
-          # Start ComfyUI in the background (remove --cpu if using a GPU runner)
-          python main.py --listen 0.0.0.0 --port 8188 --cpu > /tmp/comfyui.log 2>&1 &
+          # Start ComfyUI with CORS enabled (remove --cpu if using a GPU runner)
+          python main.py --listen 0.0.0.0 --port 8188 --cpu --enable-cors-header "*" > /tmp/comfyui.log 2>&1 &
           COMFY_PID=$!
 
           echo "Waiting for ComfyUI to start on port 8188..."
@@ -68,8 +68,8 @@ jobs:
             sleep 2
           done
 
-          # Start random Cloudflare quick tunnel
-          cloudflared tunnel --url http://127.0.0.1:8188 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
+          # Start random Cloudflare quick tunnel with rewritten Host header
+          cloudflared tunnel --url http://127.0.0.1:8188 --http-host-header 127.0.0.1:8188 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
           CF_PID=$!
 
           echo "Waiting for Cloudflare tunnel URL..."
