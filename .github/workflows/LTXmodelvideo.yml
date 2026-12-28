@@ -1,0 +1,101 @@
+name: ComfyUI LTX-Video Cloudflare Tunnel (5h 50m)
+
+on:
+  workflow_dispatch: # Manually trigger from the Actions tab
+
+jobs:
+  comfyui-ltx:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350 # 5 hours 50 minutes
+
+    steps:
+      - name: Free up disk space (optional safety buffer)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Clone ComfyUI & ComfyUI-LTXVideo
+        run: |
+          git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git
+          git clone --depth 1 https://github.com/Lightricks/ComfyUI-LTXVideo.git ComfyUI/custom_nodes/ComfyUI-LTXVideo
+          git clone --depth 1 https://github.com/ltdrdata/ComfyUI-Manager.git ComfyUI/custom_nodes/ComfyUI-Manager
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
+          pip install -r ComfyUI/requirements.txt
+          pip install -r ComfyUI/custom_nodes/ComfyUI-LTXVideo/requirements.txt
+          pip install huggingface_hub hf_transfer
+
+      - name: Download optimized LTX-Video 2B Distilled model (Hugging Face)
+        env:
+          HF_HUB_ENABLE_HF_TRANSFER: "1"
+        run: |
+          mkdir -p ComfyUI/models/checkpoints
+          huggingface-cli download Lightricks/LTX-Video \
+            ltxv-2b-0.9.8-distilled.safetensors \
+            --local-dir ComfyUI/models/checkpoints
+
+      - name: Install cloudflared
+        run: |
+          curl -L https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
+          chmod +x /tmp/cloudflared
+          sudo mv /tmp/cloudflared /usr/local/bin/cloudflared
+
+      - name: Start ComfyUI & Cloudflare Quick Tunnel (keep alive 5h 50m)
+        run: |
+          cd ComfyUI
+          # Start ComfyUI in the background (remove --cpu if using a GPU runner)
+          python main.py --listen 0.0.0.0 --port 8188 --cpu > /tmp/comfyui.log 2>&1 &
+          COMFY_PID=$!
+
+          echo "Waiting for ComfyUI to start on port 8188..."
+          for i in $(seq 1 60); do
+            if curl -s http://127.0.0.1:8188 > /dev/null; then
+              echo "ComfyUI is up!"
+              break
+            fi
+            sleep 2
+          done
+
+          # Start random Cloudflare quick tunnel
+          cloudflared tunnel --url http://127.0.0.1:8188 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
+          CF_PID=$!
+
+          echo "Waiting for Cloudflare tunnel URL..."
+          TUNNEL_URL=""
+          for i in $(seq 1 30); do
+            TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
+            if [ -n "$TUNNEL_URL" ]; then
+              break
+            fi
+            sleep 2
+          done
+
+          if [ -z "$TUNNEL_URL" ]; then
+            echo "Failed to get Cloudflare tunnel URL. Logs:"
+            cat /tmp/cloudflared.log
+            exit 1
+          fi
+
+          echo "=========================================="
+          echo "🚀 ComfyUI URL: $TUNNEL_URL"
+          echo "Model loaded: ltxv-2b-0.9.8-distilled.safetensors"
+          echo "Alive for: 5 hours 50 minutes"
+          echo "=========================================="
+
+          # Also print it to the GitHub Actions job summary page
+          echo "## 🚀 ComfyUI LTX-Video Live" >> $GITHUB_STEP_SUMMARY
+          echo "**Public URL:** [$TUNNEL_URL]($TUNNEL_URL)" >> $GITHUB_STEP_SUMMARY
+          echo "**Model:** \`ltxv-2b-0.9.8-distilled.safetensors\`" >> $GITHUB_STEP_SUMMARY
+
+          # Keep alive for 340 minutes (leaves buffer inside the 350m job timeout)
+          sleep 20400
+
+          kill $CF_PID $COMFY_PID || true
