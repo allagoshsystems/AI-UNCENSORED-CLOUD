@@ -1,4 +1,4 @@
-name: ComfyUI LTX-Video Cloudflare Tunnel (5h 50m)
+name: ComfyUI LTX-Video & Z-Image Turbo Cloudflare Tunnel (5h 50m)
 
 on:
   workflow_dispatch: # Manually trigger from the Actions tab
@@ -9,9 +9,10 @@ jobs:
     timeout-minutes: 350 # 5 hours 50 minutes
 
     steps:
-      - name: Free up disk space (optional safety buffer)
+      - name: Free up disk space (needed for ~25 GB of models)
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/share/chromium /usr/local/share/edge_driver
+          sudo apt-get clean
           df -h
 
       - name: Set up Python 3.11
@@ -33,18 +34,43 @@ jobs:
           pip install -r ComfyUI/custom_nodes/ComfyUI-LTXVideo/requirements.txt
           pip install "huggingface_hub[cli]"
 
-      - name: Download optimized LTX-Video 2B Distilled model (Hugging Face)
+      - name: Download LTX-Video 2B Distilled & Z-Image Turbo models
         run: |
           mkdir -p ComfyUI/models/checkpoints
-          if command -v hf >/dev/null 2>&1; then
-            hf download Lightricks/LTX-Video ltxv-2b-0.9.8-distilled.safetensors --local-dir ComfyUI/models/checkpoints
-          elif python -m huggingface_hub.commands.huggingface_cli --help >/dev/null 2>&1; then
-            python -m huggingface_hub.commands.huggingface_cli download Lightricks/LTX-Video ltxv-2b-0.9.8-distilled.safetensors --local-dir ComfyUI/models/checkpoints
-          else
-            curl -fL "https://huggingface.co/Lightricks/LTX-Video/resolve/main/ltxv-2b-0.9.8-distilled.safetensors" \
-              -o ComfyUI/models/checkpoints/ltxv-2b-0.9.8-distilled.safetensors
-          fi
-          ls -lh ComfyUI/models/checkpoints/ltxv-2b-0.9.8-distilled.safetensors
+          mkdir -p ComfyUI/models/diffusion_models
+          mkdir -p ComfyUI/models/text_encoders
+          mkdir -p ComfyUI/models/vae
+
+          download_hf() {
+            local url="$1"
+            local out="$2"
+            echo "Downloading $out ..."
+            curl -fL --retry 5 --retry-delay 3 -C - "$url" -o "$out"
+            ls -lh "$out"
+          }
+
+          # 1. LTX-Video 2B Distilled
+          download_hf \
+            "https://huggingface.co/Lightricks/LTX-Video/resolve/main/ltxv-2b-0.9.8-distilled.safetensors" \
+            "ComfyUI/models/checkpoints/ltxv-2b-0.9.8-distilled.safetensors"
+
+          # 2. Z-Image Turbo: Diffusion model (~11.46 GB)
+          download_hf \
+            "https://huggingface.co/Comfy-Org/z_image_turbo/resolve/main/split_files/diffusion_models/z_image_turbo_bf16.safetensors" \
+            "ComfyUI/models/diffusion_models/z_image_turbo_bf16.safetensors"
+
+          # 3. Z-Image Turbo: Text encoder (~7.49 GB)
+          download_hf \
+            "https://huggingface.co/Comfy-Org/z_image_turbo/resolve/main/split_files/text_encoders/qwen_3_4b.safetensors" \
+            "ComfyUI/models/text_encoders/qwen_3_4b.safetensors"
+
+          # 4. Z-Image Turbo: VAE (~319.77 MB)
+          download_hf \
+            "https://huggingface.co/Comfy-Org/z_image_turbo/resolve/main/split_files/vae/ae.safetensors" \
+            "ComfyUI/models/vae/ae.safetensors"
+
+          echo "Remaining disk space:"
+          df -h
 
       - name: Install cloudflared
         run: |
@@ -52,7 +78,7 @@ jobs:
           chmod +x /tmp/cloudflared
           sudo mv /tmp/cloudflared /usr/local/bin/cloudflared
 
-      - name: Start ComfyUI & Cloudflare Quick Tunnel (keep alive 5h 50m)
+      - name: Start ComfyUI, Cloudflare Tunnel & Backup Tunnel (keep alive 5h 50m)
         run: |
           cd ComfyUI
           # Start ComfyUI with CORS enabled (remove --cpu if using a GPU runner)
@@ -72,7 +98,11 @@ jobs:
           cloudflared tunnel --url http://127.0.0.1:8188 --http-host-header 127.0.0.1:8188 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
           CF_PID=$!
 
-          echo "Waiting for Cloudflare tunnel URL..."
+          # Start localhost.run SSH backup tunnel (avoids trycloudflare.com DNS delays)
+          ssh -o StrictHostKeyChecking=no -R 80:127.0.0.1:8188 nokey@localhost.run > /tmp/localhostrun.log 2>&1 &
+          LHR_PID=$!
+
+          echo "Waiting for tunnel URLs..."
           TUNNEL_URL=""
           for i in $(seq 1 30); do
             TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
@@ -82,24 +112,32 @@ jobs:
             sleep 2
           done
 
-          if [ -z "$TUNNEL_URL" ]; then
-            echo "Failed to get Cloudflare tunnel URL. Logs:"
-            cat /tmp/cloudflared.log
-            exit 1
-          fi
+          LHR_URL=""
+          for i in $(seq 1 15); do
+            LHR_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.lhr\.life' /tmp/localhostrun.log | head -n 1 || true)
+            if [ -n "$LHR_URL" ]; then
+              break
+            fi
+            sleep 2
+          done
 
           echo "=========================================="
-          echo "🚀 ComfyUI URL: $TUNNEL_URL"
-          echo "Model loaded: ltxv-2b-0.9.8-distilled.safetensors"
+          echo "🚀 Cloudflare URL: ${TUNNEL_URL:-not ready (check /tmp/cloudflared.log)}"
+          echo "🔁 Backup URL (localhost.run): ${LHR_URL:-not ready}"
+          echo "Models: LTX-Video 2B Distilled + Z-Image Turbo (diffusion, qwen_3_4b, ae)"
           echo "Alive for: 5 hours 50 minutes"
           echo "=========================================="
 
-          # Also print it to the GitHub Actions job summary page
-          echo "## 🚀 ComfyUI LTX-Video Live" >> $GITHUB_STEP_SUMMARY
-          echo "**Public URL:** [$TUNNEL_URL]($TUNNEL_URL)" >> $GITHUB_STEP_SUMMARY
-          echo "**Model:** \`ltxv-2b-0.9.8-distilled.safetensors\`" >> $GITHUB_STEP_SUMMARY
+          echo "## 🚀 ComfyUI Live" >> $GITHUB_STEP_SUMMARY
+          if [ -n "$TUNNEL_URL" ]; then
+            echo "**Cloudflare URL:** [$TUNNEL_URL]($TUNNEL_URL)" >> $GITHUB_STEP_SUMMARY
+          fi
+          if [ -n "$LHR_URL" ]; then
+            echo "**Backup URL (localhost.run):** [$LHR_URL]($LHR_URL)" >> $GITHUB_STEP_SUMMARY
+          fi
+          echo "**Models:** \`ltxv-2b-0.9.8-distilled.safetensors\`, \`z_image_turbo_bf16.safetensors\`, \`qwen_3_4b.safetensors\`, \`ae.safetensors\`" >> $GITHUB_STEP_SUMMARY
 
           # Keep alive for 340 minutes (leaves buffer inside the 350m job timeout)
           sleep 20400
 
-          kill $CF_PID $COMFY_PID || true
+          kill $CF_PID $LHR_PID $COMFY_PID || true
